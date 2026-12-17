@@ -30,6 +30,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def monitor(p):
     for line in p.stdout:
+        if any(word in line for word in ("Error:", "fatal error", "not found", "failed to")):
+            stats["errors"] = (stats.get("errors", []) + [line.strip()[-220:]])[-8:]
         for pattern, key in [
             ("Loading weights took", "weights_done"),
             ("Starting to load model", "weights_start"),
@@ -62,6 +64,8 @@ def run():
         "--port", "8001",
     ]
 
+    if os.getenv("EAGER") == "1":
+        cmd.append("--enforce-eager")
     mark("launch")
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     threading.Thread(target=monitor, args=(p,), daemon=True).start()
