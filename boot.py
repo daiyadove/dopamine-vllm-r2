@@ -7,7 +7,6 @@
 import concurrent.futures
 import hashlib
 import json
-import shutil
 import tempfile
 import http.client
 import http.server
@@ -145,11 +144,28 @@ def main():
     dst = Path("/tmp/local-model")
     dst.mkdir(exist_ok=True)
     files = [p for p in source.iterdir() if p.is_file() and not p.is_symlink()]
-    def stage(p):
-        shutil.copyfile(p, dst / p.name)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+    def stage(part):
+        p, start, length = part
+        with p.open("rb") as src, (dst / p.name).open("r+b") as target:
+            src.seek(start)
+            target.seek(start)
+            while length:
+                block = src.read(min(length, 4 << 20))
+                if not block:
+                    raise IOError("Truncated model shard")
+                target.write(block)
+                length -= len(block)
+
+    parts = []
+    chunk = 128 << 20
+    for p in files:
+        size = p.stat().st_size
+        with (dst / p.name).open("wb") as f:
+            f.truncate(size)
+        parts.extend((p, i, min(chunk, size - i)) for i in range(0, size, chunk))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=25) as pool:
         runtime = pool.submit(install_runtime)
-        list(pool.map(stage, files))
+        list(pool.map(stage, parts))
         TIMES["model"] = time.time() - START
         if sum(f.stat().st_size for f in dst.iterdir()) != int(os.environ["EXPECTED_BYTES"]):
             raise ValueError("Incomplete model copy")
@@ -165,6 +181,9 @@ def main():
         "--host", "127.0.0.1",
         "--port", "8001",
     ]
+    if os.getenv("TEXT_ONLY") == "1":
+        cmd.extend(["--language-model-only", "--max-num-seqs", "16",
+                    "--max-num-batched-tokens", "4096"])
     if os.getenv("FAST_START", "1") == "1":
         cmd.append("--enforce-eager")
     print("[VLLM] Launching:", " ".join(cmd), flush=True)
