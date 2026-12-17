@@ -1,7 +1,7 @@
 name: Build and push dopamine-vllm-r2
 on:
   push:
-    branches: [main, perf/slim-timing]
+    branches: [main, perf/volume-runtime]
   workflow_dispatch:
 
 permissions:
