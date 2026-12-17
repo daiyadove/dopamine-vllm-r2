@@ -16,6 +16,8 @@ import urllib.request
 from pathlib import Path
 
 import boto3
+from boto3.s3.transfer import TransferConfig
+from botocore.config import Config
 
 READY = {"ok": False}
 
@@ -118,6 +120,7 @@ def main():
         aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
         aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
         region_name="auto",
+        config=Config(max_pool_connections=64),
     )
     bucket = os.environ["R2_BUCKET"]
     prefix = os.environ.get("R2_PREFIX", "run-v8-fp8/")
@@ -134,12 +137,17 @@ def main():
     total_gb = sum(sz for _, sz in objs) / (1024**3)
     print(f"[R2] Downloading {len(objs)} files ({total_gb:.2f} GB) from s3://{bucket}/{prefix}...", flush=True)
 
+    # Seven shards download concurrently. Reuse connections across 64 MiB ranges.
+    transfer = TransferConfig(multipart_chunksize=64 << 20, max_concurrency=8)
+
     def dl(item):
-        key, _ = item
+        key, size = item
         out = dst / key[len(prefix):]
         out.parent.mkdir(parents=True, exist_ok=True)
-        if not out.exists():
-            s3.download_file(bucket, key, str(out))
+        if not out.is_file() or out.stat().st_size != size:
+            s3.download_file(bucket, key, str(out), Config=transfer)
+            if out.stat().st_size != size:
+                raise IOError(f"Incomplete download: {out.name}")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         list(ex.map(dl, objs))
@@ -156,6 +164,8 @@ def main():
         "--host", "127.0.0.1",
         "--port", "8001",
     ]
+    if os.getenv("FAST_START", "1") == "1":
+        cmd.append("--enforce-eager")
     print("[VLLM] Launching:", " ".join(cmd), flush=True)
     p = subprocess.Popen(cmd)
     sys.exit(p.wait())
