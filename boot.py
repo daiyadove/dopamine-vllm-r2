@@ -8,6 +8,7 @@ import concurrent.futures
 import hashlib
 import json
 import tempfile
+import shutil
 import http.client
 import http.server
 import os
@@ -144,28 +145,11 @@ def main():
     dst = Path("/tmp/local-model")
     dst.mkdir(exist_ok=True)
     files = [p for p in source.iterdir() if p.is_file() and not p.is_symlink()]
-    def stage(part):
-        p, start, length = part
-        with p.open("rb") as src, (dst / p.name).open("r+b") as target:
-            src.seek(start)
-            target.seek(start)
-            while length:
-                block = src.read(min(length, 4 << 20))
-                if not block:
-                    raise IOError("Truncated model shard")
-                target.write(block)
-                length -= len(block)
-
-    parts = []
-    chunk = 128 << 20
-    for p in files:
-        size = p.stat().st_size
-        with (dst / p.name).open("wb") as f:
-            f.truncate(size)
-        parts.extend((p, i, min(chunk, size - i)) for i in range(0, size, chunk))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=25) as pool:
+    def stage(p):
+        shutil.copyfile(p, dst / p.name)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
         runtime = pool.submit(install_runtime)
-        list(pool.map(stage, parts))
+        list(pool.map(stage, files))
         TIMES["model"] = time.time() - START
         if sum(f.stat().st_size for f in dst.iterdir()) != int(os.environ["EXPECTED_BYTES"]):
             raise ValueError("Incomplete model copy")
