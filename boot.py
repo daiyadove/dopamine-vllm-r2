@@ -2,7 +2,7 @@
 """RunPod Serverless Load-Balancing wrapper for vLLM + Cloudflare R2.
 - Implements /ping on PORT (204 while downloading/booting, 200 when vLLM :8001 is ready)
 - Reverse-proxies /v1/* (including SSE streaming) to local vLLM on 127.0.0.1:8001
-- Downloads model from Cloudflare R2 (R2_BUCKET / R2_PREFIX) in parallel on startup
+- Stages model from the attached volume in parallel on startup
 """
 import concurrent.futures
 import http.client
@@ -15,9 +15,6 @@ import time
 import urllib.request
 from pathlib import Path
 
-import boto3
-from boto3.s3.transfer import TransferConfig
-from botocore.config import Config
 
 READY = {"ok": False}
 
@@ -114,46 +111,17 @@ def main():
     print(f"[BOOT] Proxy listening on :{port} (/ping -> 204 until vLLM :8001 ready)", flush=True)
 
     t0 = time.time()
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=os.environ["R2_ENDPOINT"],
-        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
-        region_name="auto",
-        config=Config(max_pool_connections=64),
-    )
-    bucket = os.environ["R2_BUCKET"]
-    prefix = os.environ.get("R2_PREFIX", "run-v8-fp8/")
-    if not prefix.endswith("/"):
-        prefix += "/"
-    dst = Path(os.environ.get("MODEL_DIR", "/tmp/model"))
-    dst.mkdir(parents=True, exist_ok=True)
-
-    objs = []
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-        for o in page.get("Contents", []):
-            objs.append((o["Key"], o["Size"]))
-
-    total_gb = sum(sz for _, sz in objs) / (1024**3)
-    print(f"[R2] Downloading {len(objs)} files ({total_gb:.2f} GB) from s3://{bucket}/{prefix}...", flush=True)
-
-    # Seven shards download concurrently. Reuse connections across 64 MiB ranges.
-    transfer = TransferConfig(multipart_chunksize=64 << 20, max_concurrency=8)
-
-    def dl(item):
-        key, size = item
-        out = dst / key[len(prefix):]
-        out.parent.mkdir(parents=True, exist_ok=True)
-        if not out.is_file() or out.stat().st_size != size:
-            s3.download_file(bucket, key, str(out), Config=transfer)
-            if out.stat().st_size != size:
-                raise IOError(f"Incomplete download: {out.name}")
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        list(ex.map(dl, objs))
-
-    dl_sec = time.time() - t0
-    print(f"[R2] Done in {dl_sec:.1f}s ({total_gb*1024/max(1, dl_sec):.1f} MB/s)", flush=True)
+    # Stage shards concurrently on local disk to avoid random reads over NFS.
+    import shutil
+    source = Path(os.environ["MODEL_DIR"])
+    dst = Path("/tmp/local-model")
+    dst.mkdir(exist_ok=True)
+    files = [p for p in source.iterdir() if p.is_file() and not p.is_symlink()]
+    def stage(p):
+        shutil.copyfile(p, dst / p.name)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(stage, files))
+    print(f"[BOOT] Staged {len(files)} files in {time.time()-t0:.1f}s", flush=True)
 
     cmd = [
         "/usr/local/bin/vllm", "serve", str(dst),
