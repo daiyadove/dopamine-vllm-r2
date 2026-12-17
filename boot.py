@@ -3,17 +3,14 @@ import time
 start = time.monotonic()
 import json
 import concurrent.futures
-import http.client
 import http.server
 import os
 import subprocess
-import sys
 import threading
-import time
 import urllib.request
 from pathlib import Path
 
-import boto3
+
 
 
 stats = {"started": time.time() - (time.monotonic() - start)}
@@ -48,42 +45,10 @@ def run():
     mark("fetch_start")
     dst = Path("/tmp/model")
     dst.mkdir(exist_ok=True)
-    if os.getenv("SOURCE") == "volume":
-        import shutil
-        files = list(Path(os.environ["MODEL_DIR"]).iterdir())
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            list(pool.map(lambda f: shutil.copyfile(f, dst / f.name), files))
-    else:
-        s3 = boto3.client(
-            "s3",
-            endpoint_url=os.environ["R2_ENDPOINT"],
-            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
-            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
-            region_name="auto",
-        )
-        bucket = os.environ["R2_BUCKET"]
-        prefix = os.environ.get("R2_PREFIX", "run-v8-fp8/")
-        if not prefix.endswith("/"):
-            prefix += "/"
-
-
-
-        objs = []
-        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-            for o in page.get("Contents", []):
-                objs.append((o["Key"], o["Size"]))
-
-
-        def dl(item):
-            key, _ = item
-            out = dst / key[len(prefix):]
-            out.parent.mkdir(parents=True, exist_ok=True)
-            if not out.exists():
-                s3.download_file(bucket, key, str(out))
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            list(ex.map(dl, objs))
-
+    import shutil
+    files = list(Path(os.environ["MODEL_DIR"]).iterdir())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda f: shutil.copyfile(f, dst / f.name), files))
     mark("fetch_done")
     stats["bytes"] = sum(f.stat().st_size for f in dst.iterdir())
     assert stats["bytes"] == int(os.environ["EXPECTED_BYTES"])
